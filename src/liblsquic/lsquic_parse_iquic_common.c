@@ -419,7 +419,7 @@ lsquic_iquic_gen_retry_pkt (unsigned char *buf, size_t bufsz,
     memcpy(p, dcid->idbuf, dcid->len);
     p += dcid->len;
     *p++ = 0xC0
-         | (3 << 4)
+         | ((version == LSQVER_I002 ? 0 : 3) << 4)
          | random_nybble
          ;
     ver_tag = lsquic_ver2tag(version);

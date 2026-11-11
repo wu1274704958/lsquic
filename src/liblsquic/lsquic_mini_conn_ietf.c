@@ -202,7 +202,11 @@ imico_process_version_negociation (struct ietf_mini_conn *conn,
     common_versions = conn->imc_enpub->enp_settings.es_versions
                 & params->tp_versions;
     ver = highest_bit_set(common_versions);
-    if (conn->imc_conn.cn_version != (enum lsquic_version)ver)
+    /* Once a packet using the original version has been sent or queued,
+     * the client can already have committed to that version.  Do not
+     * switch keys while that packet is in flight. */
+    if (conn->imc_conn.cn_version != (enum lsquic_version)ver
+        && !conn->imc_sent_packnos && TAILQ_EMPTY(&conn->imc_packets_out))
     {
         LSQ_DEBUG("version negociation: switch version from %s to %s",
                   lsquic_ver2str[conn->imc_conn.cn_version],
