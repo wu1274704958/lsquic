@@ -2291,13 +2291,18 @@ send_ctl_allocate_packet (struct lsquic_send_ctl *ctl, enum packno_bits bits,
             packet_out->po_header_type = HETY_INITIAL;
             if (ctl->sc_token)
             {
-                (void) send_ctl_set_packet_out_token(ctl, packet_out);
-                if (packet_out->po_n_alloc > packet_out->po_token_len)
-                    packet_out->po_n_alloc -= packet_out->po_token_len;
+                /* The allocation already reserves the one-byte empty token
+                 * length. Account for the token and its wider length field. */
+                size_t extra = ctl->sc_token_sz + vint_size(ctl->sc_token_sz) - 1;
+                if (extra < packet_out->po_n_alloc
+                    && need_at_least <= packet_out->po_n_alloc - extra
+                    && 0 == send_ctl_set_packet_out_token(ctl, packet_out))
+                    packet_out->po_n_alloc -= (unsigned short) extra;
                 else
                 {
                     /* XXX fail earlier: when retry token is parsed out */
-                    LSQ_INFO("token is too long: cannot allocate packet");
+                    LSQ_INFO("cannot allocate packet with Initial token");
+                    send_ctl_destroy_packet(ctl, packet_out);
                     return NULL;
                 }
             }
@@ -3357,6 +3362,7 @@ split_lost_packet (struct lsquic_send_ctl *ctl,
                     lsquic_packet_out_pns(packet_out), 0, 0,
     };
     unsigned count;
+    size_t replacement_size = 0;
 
     assert(packet_out->po_flags & PO_LOST);
 
@@ -3366,6 +3372,8 @@ split_lost_packet (struct lsquic_send_ctl *ctl,
     while (new = lsquic_packet_resize_next(&prctx), new != NULL)
     {
         ++count;
+        if (count == 1)
+            replacement_size = lconn->cn_pf->pf_packout_size(lconn, new);
         TAILQ_INSERT_BEFORE(packet_out, new, po_next);
         new->po_flags |= PO_LOST;
     }
@@ -3374,7 +3382,10 @@ split_lost_packet (struct lsquic_send_ctl *ctl,
         LSQ_WARN("error resizing lost packet #%"PRIu64, packet_out->po_packno);
         return -1;
     }
-    if (!(count > 1 && one_ctx.fetched == 1 && one_ctx.discarded == 1))
+    /* After Retry, regenerated CRYPTO frames can fit in one packet even
+     * when the original Initial plus its token exceeded the path limit. */
+    if (!(count > 0 && (count > 1 || replacement_size <= packet_out->po_path->np_pack_size)
+                     && one_ctx.fetched == 1 && one_ctx.discarded == 1))
     {
         /* A bit of insurance, this being new code */
         LSQ_WARN("unexpected values resizing lost packet: count: %u; "
