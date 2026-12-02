@@ -2020,7 +2020,31 @@ send_ctl_maybe_zero_pad (struct lsquic_send_ctl *ctl,
     assert(cum_size <= limit);
     size = limit - cum_size;
     if (size > lsquic_packet_out_avail(initial_packet))
-        size = lsquic_packet_out_avail(initial_packet);
+    {
+        struct lsquic_mm *const mm = &ctl->sc_enpub->enp_mm;
+        struct lsquic_packet_out *buffer;
+        unsigned char *data;
+        unsigned short capacity;
+
+        /* Retry can shorten an Initial header after its buffer was allocated.
+         * Expand the payload buffer to fill the same 1200-byte datagram. */
+        capacity = initial_packet->po_data_sz + size;
+        buffer = lsquic_mm_get_packet_out(mm,
+                         ctl->sc_conn_pub->packet_out_malo, capacity);
+        if (!buffer)
+            size = lsquic_packet_out_avail(initial_packet);
+        else
+        {
+            memcpy(buffer->po_data, initial_packet->po_data,
+                                                   initial_packet->po_data_sz);
+            data = initial_packet->po_data;
+            initial_packet->po_data = buffer->po_data;
+            buffer->po_data = data;
+            buffer->po_n_alloc = initial_packet->po_n_alloc;
+            initial_packet->po_n_alloc = capacity;
+            lsquic_mm_put_packet_out(mm, buffer);
+        }
+    }
     if (size)
     {
         memset(initial_packet->po_data + initial_packet->po_data_sz, 0, size);
