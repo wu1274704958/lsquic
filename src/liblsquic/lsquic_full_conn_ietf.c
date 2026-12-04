@@ -6629,7 +6629,7 @@ process_new_token_frame (struct ietf_full_conn *conn,
     }
     if (conn->ifc_enpub->enp_stream_if->on_new_token)
         conn->ifc_enpub->enp_stream_if->on_new_token(
-                        conn->ifc_enpub->enp_stream_if_ctx, token, token_sz);
+                        &conn->ifc_conn, token, token_sz);
     return parsed_len;
 }
 
