@@ -116,6 +116,101 @@ send_ctl_expire (struct lsquic_send_ctl *, enum packnum_space,
 static void
 set_retx_alarm (struct lsquic_send_ctl *, enum packnum_space, lsquic_time_t);
 
+/* DATAGRAM and the dedicated probe elicit ACKs without being retransmitted. */
+static int
+is_datagram_pto_packet (const lsquic_packet_out_t *packet)
+{
+    return (packet->po_frame_types & QUIC_FTBIT_DATAGRAM)
+        || (packet->po_flags & PO_DATAGRAM_PTO);
+}
+
+
+static void
+update_datagram_pto (lsquic_send_ctl_t *ctl)
+{
+    const lsquic_packet_out_t *packet;
+    lsquic_time_t srtt, variance, granularity, delay;
+
+    if (!ctl->sc_datagram_pto_enabled)
+        return;
+    if (!lsquic_alarmset_is_set(ctl->sc_alset, AL_RETX_APP))
+    {
+        for (packet = TAILQ_LAST(&ctl->sc_unacked_packets[PNS_APP],
+                                                  lsquic_packets_tailq);
+             packet; packet = TAILQ_PREV(packet, lsquic_packets_tailq, po_next))
+            if (!(packet->po_flags & (PO_LOSS_REC | PO_POISON))
+                && lsquic_packet_out_enc_level(packet) == ENC_LEV_APP
+                && is_datagram_pto_packet(packet))
+            {
+                srtt = lsquic_rtt_stats_get_srtt(&ctl->sc_conn_pub->rtt_stats);
+                variance = lsquic_rtt_stats_get_rttvar(&ctl->sc_conn_pub->rtt_stats);
+                if (!srtt)
+                {
+                    srtt = INITIAL_RTT;
+                    variance = INITIAL_RTT / 2;
+                }
+                granularity = ctl->sc_enpub->enp_settings.es_clock_granularity;
+                if (!granularity)
+                    granularity = LSQUIC_DF_CLOCK_GRANULARITY;
+                variance *= 4;
+                if (variance < granularity)
+                    variance = granularity;
+                delay = (srtt + variance + ctl->sc_conn_pub->max_peer_ack_usec)
+                                               << ctl->sc_datagram_pto_count;
+                lsquic_alarmset_set(ctl->sc_alset, AL_DATAGRAM_PTO,
+                                                    packet->po_sent + delay);
+                return;
+            }
+    }
+    lsquic_alarmset_unset(ctl->sc_alset, AL_DATAGRAM_PTO);
+    ctl->sc_datagram_pto_due = 0;
+    ctl->sc_datagram_pto_count = 0;
+}
+
+
+static void
+datagram_pto_rings (enum alarm_id id, void *ctx, lsquic_time_t expiry,
+                                                    lsquic_time_t now)
+{
+    lsquic_send_ctl_t *const ctl = ctx;
+    (void) id;
+    (void) expiry;
+    (void) now;
+    if (!lsquic_alarmset_is_set(ctl->sc_alset, AL_RETX_APP))
+        ctl->sc_datagram_pto_due = 1;
+}
+
+
+void
+lsquic_send_ctl_enable_datagram_pto (lsquic_send_ctl_t *ctl)
+{
+    if (!ctl->sc_datagram_pto_enabled)
+    {
+        ctl->sc_datagram_pto_enabled = 1;
+        lsquic_alarmset_init_alarm(ctl->sc_alset, AL_DATAGRAM_PTO,
+                                                   datagram_pto_rings, ctl);
+        update_datagram_pto(ctl);
+    }
+}
+
+
+int
+lsquic_send_ctl_take_datagram_probe (lsquic_send_ctl_t *ctl)
+{
+    const lsquic_packet_out_t *packet;
+
+    if (!ctl->sc_datagram_pto_due)
+        return 0;
+    ctl->sc_datagram_pto_due = 0;
+    /* A blocked UDP socket can leave the previous probe in the send queue. */
+    TAILQ_FOREACH(packet, &ctl->sc_scheduled_packets, po_next)
+        if (packet->po_flags & PO_DATAGRAM_PTO)
+            return 0;
+    if (ctl->sc_datagram_pto_count < MAX_RTO_BACKOFFS)
+        ++ctl->sc_datagram_pto_count;
+    return 1;
+}
+
 static int
 send_ctl_detect_losses (struct lsquic_send_ctl *, enum packnum_space,
                                                         lsquic_time_t time);
@@ -316,6 +411,8 @@ retx_alarm_rings (enum alarm_id al_id, void *ctx, lsquic_time_t expiry, lsquic_t
     packet_out = send_ctl_first_unacked_retx_packet(ctl, pns);
     if (packet_out)
         set_retx_alarm(ctl, pns, now);
+    if (pns == PNS_APP)
+        update_datagram_pto(ctl);
     lsquic_send_ctl_sanity_check(ctl);
 }
 
@@ -757,6 +854,9 @@ lsquic_send_ctl_sent_packet (lsquic_send_ctl_t *ctl,
         if (ctl->sc_n_in_flight_retx == 1)
             ctl->sc_flags |= SC_WAS_QUIET;
     }
+    if (pns == PNS_APP && (is_datagram_pto_packet(packet_out)
+        || lsquic_alarmset_is_set(ctl->sc_alset, AL_DATAGRAM_PTO)))
+        update_datagram_pto(ctl);
     /* TODO: Do we really want to use those for RTT info? Revisit this. */
     /* Hold on to packets that are not retransmittable because we need them
      * to sample RTT information.  They are released when ACK is received.
@@ -1470,6 +1570,12 @@ lsquic_send_ctl_got_ack (lsquic_send_ctl_t *ctl,
     }
 
   update_n_stop_waiting:
+    if (pns == PNS_APP && ctl->sc_datagram_pto_enabled)
+    {
+        if (one_rtt_cnt)
+            ctl->sc_datagram_pto_count = 0;
+        update_datagram_pto(ctl);
+    }
     if (!(ctl->sc_flags & (SC_NSTP|SC_IETF)))
     {
         if (smallest_unacked > smallest_acked(acki))
@@ -2069,7 +2175,8 @@ lsquic_send_ctl_next_packet_to_send_predict (struct lsquic_send_ctl *ctl)
     n_rtos = ~0u;
     TAILQ_FOREACH(packet_out, &ctl->sc_scheduled_packets, po_next)
     {
-        if (!(packet_out->po_frame_types
+        if (!(packet_out->po_flags & PO_DATAGRAM_PTO)
+            && !(packet_out->po_frame_types
                     & ((1 << QUIC_FRAME_ACK) | (1 << QUIC_FRAME_CRYPTO)))
             && 0 == ctl->sc_next_limit
             && 0 != (n_rtos == ~0u ? /* Initialize once */
@@ -2116,7 +2223,8 @@ lsquic_send_ctl_next_packet_to_send (struct lsquic_send_ctl *ctl,
     /* Note: keep logic in this function and in
      * lsquic_send_ctl_next_packet_to_send_predict() in synch.
      */
-    if (!(packet_out->po_frame_types
+    if (!(packet_out->po_flags & PO_DATAGRAM_PTO)
+            && !(packet_out->po_frame_types
                 & ((1 << QUIC_FRAME_ACK) | (1 << QUIC_FRAME_CRYPTO)))
             && send_ctl_get_n_consec_rtos(ctl))
     {

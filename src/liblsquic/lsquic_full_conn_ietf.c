@@ -4577,6 +4577,38 @@ generate_ping_frame (struct ietf_full_conn *conn, lsquic_time_t now)
 }
 
 
+/* A PTO may send one ack-eliciting packet beyond the congestion window. */
+static int
+generate_datagram_probe (struct ietf_full_conn *conn)
+{
+    struct lsquic_packet_out *packet;
+    int sz;
+
+    packet = lsquic_send_ctl_new_packet_out(&conn->ifc_send_ctl, 1, PNS_APP,
+                                                            CUR_NPATH(conn));
+    if (!packet)
+        return -1;
+    sz = conn->ifc_conn.cn_pf->pf_gen_ping_frame(packet->po_data,
+                                              lsquic_packet_out_avail(packet));
+    if (sz < 0 || 0 != lsquic_packet_out_add_frame(packet, conn->ifc_pub.mm,
+                                                   0, QUIC_FRAME_PING, 0, sz))
+    {
+        lsquic_packet_out_destroy(packet, conn->ifc_enpub,
+                                                   packet->po_path->np_peer_ctx);
+        return -1;
+    }
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet, sz);
+    /* Keep this PING if the scheduled packet has to be renumbered before
+     * its first send. PING is excluded from the retransmission mask. */
+    packet->po_frame_types |= QUIC_FTBIT_PING;
+    /* Do not attach normal application data to this probe. */
+    packet->po_flags |= PO_DATAGRAM_PTO | PO_STREAM_END;
+    lsquic_send_ctl_scheduled_one(&conn->ifc_send_ctl, packet);
+    LSQ_DEBUG("scheduled DATAGRAM PTO probe");
+    return 0;
+}
+
+
 static void
 generate_handshake_done_frame (struct ietf_full_conn *conn,
                                                         lsquic_time_t unused)
@@ -4966,6 +4998,8 @@ handshake_confirmed (struct ietf_full_conn *conn)
      */
     conn->ifc_conn.cn_esf.i->esfi_handshake_confirmed(
                                         conn->ifc_conn.cn_enc_session);
+    if (conn->ifc_flags & IFC_DATAGRAMS)
+        lsquic_send_ctl_enable_datagram_pto(&conn->ifc_send_ctl);
     if (!(conn->ifc_flags & (IFC_SERVER|IFC_MIGRA)))
     {
         conn->ifc_flags |= IFC_MIGRA;   /* Perform migration just once */
@@ -8485,6 +8519,17 @@ ietf_full_conn_ci_tick (struct lsquic_conn *lconn, lsquic_time_t now)
 
     lsquic_alarmset_ring_expired(&conn->ifc_alset, now);
     CLOSE_IF_NECESSARY();
+
+    if ((CUR_CPATH(conn)->cop_flags & COP_VALIDATED)
+        && !(conn->ifc_flags & IFC_CLOSING)
+        && lsquic_send_ctl_take_datagram_probe(&conn->ifc_send_ctl))
+    {
+        if (0 != generate_datagram_probe(conn))
+            ABORT_ERROR("could not allocate DATAGRAM PTO probe");
+        else
+            tick |= TICK_SEND;
+        CLOSE_IF_NECESSARY();
+    }
 
     /* To make things simple, only stream 1 is active until the handshake
      * has been completed.  This will be adjusted in the future: the client

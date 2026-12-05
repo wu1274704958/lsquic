@@ -39,6 +39,7 @@ enum alarm_id {
     AL_SESS_TICKET,
     AL_BLOCKED_KA,      /* Blocked Keep-Alive */
     AL_PACK_TOL,        /* Calculate packet tolerance */
+    AL_DATAGRAM_PTO,
     MAX_LSQUIC_ALARMS
 };
 

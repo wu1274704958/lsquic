@@ -145,7 +145,16 @@ typedef struct lsquic_send_ctl {
     unsigned                        sc_square_count;/* Used to set square bit */
     unsigned                        sc_reord_thresh;
     signed char                     sc_cidlen;      /* For debug purposes */
+    unsigned char                   sc_datagram_pto_enabled;
+    unsigned char                   sc_datagram_pto_due;
+    unsigned char                   sc_datagram_pto_count;
 } lsquic_send_ctl_t;
+
+void
+lsquic_send_ctl_enable_datagram_pto (lsquic_send_ctl_t *);
+
+int
+lsquic_send_ctl_take_datagram_probe (lsquic_send_ctl_t *);
 
 void
 lsquic_send_ctl_init (lsquic_send_ctl_t *, struct lsquic_alarmset *,
